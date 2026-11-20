@@ -23,7 +23,7 @@ namespace RazerBattery
                         time.Elapsed.TotalMilliseconds);
                     if (i < 2) Thread.Sleep(2000);
                 }
-                Console.WriteLine("System temperature is firmware zone TZ00, not a verified CPU package sensor.");
+                Console.WriteLine(reading.SystemSourceNote);
                 return reading.CpuLoad.HasValue && reading.CpuMHz.HasValue && reading.GpuLoad.HasValue &&
                     reading.GpuMHz.HasValue && reading.GpuTemperature.HasValue && reading.SystemTemperature.HasValue ? 0 : 1;
             }

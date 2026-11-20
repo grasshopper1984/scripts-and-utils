@@ -167,6 +167,63 @@ namespace RazerBattery
             Check(HardwareReading.InRange(0, 0, 100) == 0, "Zero GPU load is valid");
             Check(HardwareReading.Temperature(null) == "--" && HardwareReading.Percent(0) == "0%" &&
                 HardwareReading.Clock(4536) == "4.54 GHz", "Display distinguishes missing values and zero, with clock units");
+            RadeonTests();
+        }
+
+        private static void RadeonTests()
+        {
+            Check(Marshal.SizeOf(typeof(RadeonReader.AdapterInfo)) == 1572 &&
+                Marshal.OffsetOf(typeof(RadeonReader.AdapterInfo), "AdapterIndex").ToInt32() == 4 &&
+                Marshal.OffsetOf(typeof(RadeonReader.AdapterInfo), "Bus").ToInt32() == 264 &&
+                Marshal.OffsetOf(typeof(RadeonReader.AdapterInfo), "Function").ToInt32() == 272 &&
+                RadeonReader.LogInts * sizeof(int) == 2052, "AMD display library native layouts");
+            int supported = 1 + 2 * RadeonReader.SocSensor, value = supported + 1;
+            var log = new int[RadeonReader.LogInts];
+            Check(!RadeonReader.SocCelsius(log).HasValue && !RadeonReader.SocCelsius(null).HasValue &&
+                !RadeonReader.SocCelsius(new int[8]).HasValue, "An unsupported or missing SoC sensor is no reading");
+            log[value] = 49;
+            Check(!RadeonReader.SocCelsius(log).HasValue, "A value the driver does not mark supported is ignored");
+            log[supported] = 1;
+            Check(RadeonReader.SocCelsius(log) == 49, "SoC temperature is whole degrees Celsius");
+            log[value] = 0;
+            Check(!RadeonReader.SocCelsius(log).HasValue, "A supported SoC sensor reporting zero is not shown as 0 degrees");
+            log[value] = 49000;
+            Check(!RadeonReader.SocCelsius(log).HasValue, "A SoC value in another unit is rejected, not displayed");
+            log[value] = -5;
+            Check(!RadeonReader.SocCelsius(log).HasValue, "A negative SoC value is rejected");
+            var graphicsOnly = new int[RadeonReader.LogInts];
+            graphicsOnly[1 + 2 * 28] = 1;
+            graphicsOnly[2 + 2 * 28] = 45;
+            Check(!RadeonReader.SocCelsius(graphicsOnly).HasValue, "Another temperature sensor never stands in for the SoC sensor");
+
+            log[value] = 49;
+            var zone = new HardwareReading { SystemTemperature = 62.05 };
+            RadeonReader.Apply(zone, log);
+            Check(zone.SystemTemperature == 62.05 && zone.SystemSource == TemperatureSource.FirmwareZone &&
+                zone.Description.Contains("TZ00") && zone.Description.Contains("sensor mapping is unverified"),
+                "A firmware zone reading is kept; the AMD sensor is only a fallback");
+            var fallback = new HardwareReading();
+            Check(fallback.SystemSourceNote.Contains("unavailable") && !fallback.Description.Contains("unverified"),
+                "With no reading, no source is claimed");
+            RadeonReader.Apply(fallback, log);
+            Check(fallback.SystemTemperature == 49 && fallback.SystemSource == TemperatureSource.RadeonSoc &&
+                fallback.Description.Contains("not a CPU core temperature") && !fallback.Description.Contains("TZ00"),
+                "Without a firmware zone, the AMD SoC sensor is shown and named as such");
+            var neither = new HardwareReading();
+            RadeonReader.Apply(neither, graphicsOnly);
+            Check(!neither.SystemTemperature.HasValue && neither.SystemSource == TemperatureSource.FirmwareZone,
+                "Neither source leaves the system temperature unavailable");
+
+            var adapters = new RadeonReader.AdapterInfo[5];
+            adapters[0].AdapterIndex = 0; adapters[0].Bus = 11;
+            adapters[1].AdapterIndex = 1; adapters[1].Bus = 11;
+            adapters[2].AdapterIndex = 2; adapters[2].Bus = 11;
+            adapters[3].AdapterIndex = 7; adapters[3].Bus = 1;
+            adapters[4].AdapterIndex = 8; adapters[4].Bus = 1; adapters[4].Function = 1;
+            var candidates = RadeonReader.Candidates(adapters);
+            Check(candidates.Count == 3 && candidates[0] == 0 && candidates[1] == 7 && candidates[2] == 8,
+                "Each physical adapter is tried once, however many display outputs list it");
+            Check(RadeonReader.Candidates(new RadeonReader.AdapterInfo[0]).Count == 0, "No adapters, no candidates");
         }
 
         private static void PollerTests()
