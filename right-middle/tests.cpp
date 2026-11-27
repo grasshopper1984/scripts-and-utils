@@ -6,6 +6,7 @@
 #include <vector>
 #include <initializer_list>
 #include <limits>
+#include <utility>
 
 // Exercise the actual hook/delivery code with a fake OS boundary. These tests
 // never inject into the desktop, claim a hook, move the pointer, or change settings.
@@ -13,6 +14,7 @@ UINT WINAPI FakeSendInput(UINT, LPINPUT, int);
 UINT_PTR WINAPI FakeSetTimer(HWND, UINT_PTR, UINT, TIMERPROC);
 BOOL WINAPI FakeKillTimer(HWND, UINT_PTR);
 BOOL WINAPI FakePostMessage(HWND, UINT, WPARAM, LPARAM);
+LRESULT WINAPI FakeSendMessage(HWND, UINT, WPARAM, LPARAM);
 LRESULT WINAPI FakeNextHook(HHOOK, int, WPARAM, LPARAM);
 BOOL WINAPI FakeUnhook(HHOOK);
 HHOOK WINAPI FakeInstallHook(int, HOOKPROC, HINSTANCE, DWORD);
@@ -22,6 +24,7 @@ SHORT WINAPI FakeAsyncKey(int);
 #define SetTimer FakeSetTimer
 #define KillTimer FakeKillTimer
 #define PostMessageW FakePostMessage
+#define SendMessageW FakeSendMessage
 #define CallNextHookEx FakeNextHook
 #define UnhookWindowsHookEx FakeUnhook
 #define SetWindowsHookExW FakeInstallHook
@@ -31,10 +34,16 @@ SHORT WINAPI FakeAsyncKey(int);
 namespace {
 unsigned checks = 0;
 std::vector<DWORD> delivered;
+using KeyEvent = std::pair<int, DWORD>; // Virtual key and KEYEVENTF flags.
+std::vector<KeyEvent> deliveredKeys;
+std::vector<WPARAM> shortcuts;
+unsigned keyBatches = 0;
 std::vector<UINT> sendPlan;
 unsigned planIndex = 0;
 bool holdTimerOn = false, cleanupTimerOn = false, failTimer = false, failHook = false;
 bool failOutputPost = false;
+bool failShortcutPost = false, keyboardFailurePosted = false, failKeyboardHook = false;
+bool physicalCaps = false, physicalCtrl = false, physicalSpace = false, keyCleanupTimerOn = false;
 bool physicalRight = false, physicalMiddle = false;
 bool insideHook = false;
 unsigned nextCalls = 0;
@@ -57,6 +66,10 @@ void ResetRuntime() {
     gesture.Synchronize(false, false);
     gesture.SetEnabled(true);
     mouseHook = reinterpret_cast<HHOOK>(1);
+    caps_lock::hook = reinterpret_cast<HHOOK>(2);
+    caps_lock::press = caps_lock::Press::idle;
+    caps_lock::generation = 0;
+    caps_lock::ctrlUpOwed = caps_lock::spaceUpOwed = false;
     middleUpOwed = rightUpOwed = false;
     requestedEnabled = sessionActive = true;
     enabled.store(true);
@@ -65,6 +78,9 @@ void ResetRuntime() {
     holdTimerOn = cleanupTimerOn = failTimer = failHook = false;
     failOutputPost = false;
     physicalRight = physicalMiddle = false;
+    physicalCaps = physicalCtrl = physicalSpace = keyCleanupTimerOn = false;
+    failShortcutPost = keyboardFailurePosted = failKeyboardHook = false;
+    deliveredKeys.clear(); shortcuts.clear(); keyBatches = 0;
 }
 
 LRESULT Mouse(UINT message, DWORD time, DWORD flags = 0, ULONG_PTR tag = 0, bool drain = true) {
@@ -75,6 +91,20 @@ LRESULT Mouse(UINT message, DWORD time, DWORD flags = 0, ULONG_PTR tag = 0, bool
     insideHook = false;
     if (drain) DrainOutput();
     return result;
+}
+
+LRESULT Keyboard(UINT message, DWORD vk = VK_CAPITAL, DWORD flags = 0, ULONG_PTR tag = 0) {
+    KBDLLHOOKSTRUCT data{};
+    data.vkCode = vk; data.flags = flags; data.dwExtraInfo = tag;
+    insideHook = true;
+    const auto result = caps_lock::KeyboardHook(HC_ACTION, message, reinterpret_cast<LPARAM>(&data));
+    insideHook = false;
+    return result;
+}
+
+void DispatchShortcuts() {
+    for (const auto generation : shortcuts) UiProc(ui, ShortcutMessage, generation, 0);
+    shortcuts.clear();
 }
 
 void GestureTests() {
@@ -361,16 +391,133 @@ void RuntimeTests() {
     SetEnabled(true);
     Check(failed.load() && !enabled.load() && mouseHook == nullptr, "hook install failure stays disabled");
 }
+
+void KeyboardTests() {
+    const std::vector<KeyEvent> chord{{VK_LCONTROL, 0}, {VK_SPACE, 0},
+        {VK_SPACE, KEYEVENTF_KEYUP}, {VK_LCONTROL, KEYEVENTF_KEYUP}};
+    ResetRuntime();
+    Check(caps_lock::KeyboardHook(-1, 0, 0) == 77, "ignore non-action keyboard hooks");
+    Check(Keyboard(WM_KEYDOWN, 'A') == 77 && Keyboard(WM_KEYUP, 'A') == 77, "ordinary typing passes through");
+    Check(Keyboard(WM_KEYDOWN, VK_CAPITAL, LLKHF_INJECTED) == 77 &&
+        Keyboard(WM_KEYUP, VK_CAPITAL, 0, InjectionTag) == 77, "injected Caps Lock passes through");
+    Check(Keyboard(WM_KEYUP) == 77 && shortcuts.empty(), "unowned key-up does not send a shortcut");
+    Check(Keyboard(WM_KEYDOWN) == 1 && Keyboard(WM_KEYDOWN) == 1, "Caps Lock and auto-repeat are consumed");
+    Check(Keyboard(WM_KEYUP, VK_CAPITAL, LLKHF_INJECTED) == 77 && Keyboard(WM_KEYDOWN) == 1,
+        "injected release does not end the physical hold");
+    Check(shortcuts.size() == 1 && deliveredKeys.empty(), "one deferred shortcut per press");
+    Mouse(WM_RBUTTONDOWN, 0);
+    Mouse(WM_MOUSEMOVE, 200);
+    DispatchShortcuts();
+    Check(deliveredKeys == chord && keyBatches == 1, "Ctrl+Space is pressed and released in a single batch");
+    Check(Keyboard(WM_KEYUP) == 1, "release of mapped Caps Lock is consumed");
+    Mouse(WM_RBUTTONUP, 250);
+    Check(delivered == std::vector<DWORD>({MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP}),
+        "switching during a drag preserves the mouse button sequence");
+    Check(Keyboard(WM_SYSKEYDOWN) == 1 && Keyboard(WM_SYSKEYUP) == 1 &&
+        Keyboard(WM_KEYDOWN) == 1 && Keyboard(WM_KEYUP) == 1, "separate taps each queue a shortcut");
+    DispatchShortcuts();
+    Check(keyBatches == 3, "rapid taps are not coalesced");
+
+    ResetRuntime();
+    physicalCtrl = true;
+    Keyboard(WM_KEYDOWN); Keyboard(WM_KEYUP);
+    DispatchShortcuts();
+    Check(deliveredKeys == std::vector<KeyEvent>({{VK_SPACE, 0}, {VK_SPACE, KEYEVENTF_KEYUP}}),
+        "an already-held Ctrl supplies the modifier and stays down");
+    physicalSpace = true;
+    Keyboard(WM_KEYDOWN); Keyboard(WM_KEYUP);
+    DispatchShortcuts();
+    Check(keyBatches == 1, "an already-held Space keeps its native press and release");
+
+    ResetRuntime();
+    Mouse(WM_RBUTTONDOWN, 0); Mouse(WM_MOUSEMOVE, 200);
+    Keyboard(WM_KEYDOWN);
+    UiProc(ui, WM_HOTKEY, HotkeyId, 0);
+    Check(!enabled.load() && !middleUpOwed && mouseHook && caps_lock::hook,
+        "hotkey pauses both mappings and releases a held middle button");
+    Check(Keyboard(WM_KEYDOWN) == 1 && Keyboard(WM_KEYUP) == 1 && !caps_lock::hook,
+        "paused hook consumes the owned repeat and release, then unhooks");
+    Check(Mouse(WM_RBUTTONUP, 250) == 1 && !mouseHook, "paused mouse drains its own matching release");
+    physicalCaps = true;
+    UiProc(ui, WM_HOTKEY, HotkeyId, 0);
+    Check(enabled.load() && mouseHook && caps_lock::hook, "hotkey resumes both mappings");
+    DispatchShortcuts();
+    Check(deliveredKeys.empty(), "a queued shortcut from before pause cannot fire after resume");
+    Check(Keyboard(WM_KEYDOWN) == 77 && Keyboard(WM_KEYUP) == 77, "a native Caps Lock held on resume passes through");
+    physicalCaps = false;
+    Check(Keyboard(WM_KEYDOWN) == 1, "a fresh press maps immediately after the native release");
+    DispatchShortcuts();
+    Toggle(); Toggle();
+    Check(Keyboard(WM_KEYDOWN) == 1 && Keyboard(WM_KEYUP) == 1 && shortcuts.empty(),
+        "resuming a mapped hold cannot switch input methods twice");
+    Toggle();
+    Check(!mouseHook && !caps_lock::hook, "both idle hooks are removed while paused");
+
+    ResetRuntime();
+    Keyboard(WM_KEYDOWN);
+    UiProc(ui, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, 0);
+    Check(!enabled.load() && !caps_lock::hook, "session lock detaches the keyboard hook");
+    UiProc(ui, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, 0); // Key-up occurred on the secure desktop.
+    Check(Keyboard(WM_KEYDOWN) == 1 && Keyboard(WM_KEYUP) == 1, "unlock accepts the first fresh Caps Lock press");
+    DispatchShortcuts();
+    Check(keyBatches == 1, "unlock drops the old shortcut and sends the fresh one");
+    Toggle();
+    UiProc(ui, WM_POWERBROADCAST, PBT_APMSUSPEND, 0);
+    UiProc(ui, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
+    Check(!enabled.load() && !mouseHook && !caps_lock::hook, "both mappings remain paused across sleep");
+
+    ResetRuntime();
+    Toggle();
+    failKeyboardHook = true;
+    Toggle();
+    Check(failed.load() && !enabled.load() && !mouseHook && !caps_lock::hook,
+        "failure to install the keyboard hook pauses the mouse too");
+    ResetRuntime();
+    failShortcutPost = true;
+    Check(Keyboard(WM_KEYDOWN) == 77 && keyboardFailurePosted, "a failed shortcut post lets the native press through");
+    InputProc(inputWindow, InputFailureMessage, 0, 0);
+    caps_lock::SyncHook();
+    Check(!enabled.load() && !caps_lock::hook && !mouseHook, "queue failure pauses both mappings");
+
+    for (unsigned prefix = 0; prefix < chord.size(); ++prefix) {
+        ResetRuntime();
+        sendPlan = {prefix, 0}; // Block the first cleanup, then let the retry succeed.
+        Keyboard(WM_KEYDOWN); Keyboard(WM_KEYUP);
+        DispatchShortcuts();
+        Check(failed.load() && !enabled.load() && !mouseHook, "incomplete shortcut pauses both mappings");
+        Check(keyCleanupTimerOn == (prefix != 0), "cleanup retries only when a key is still down");
+        UiProc(ui, WM_TIMER, KeyCleanupTimer, 0);
+        auto expected = std::vector<KeyEvent>(chord.begin(), chord.begin() + prefix);
+        if (prefix == 2) expected.emplace_back(VK_SPACE, KEYEVENTF_KEYUP);
+        if (prefix != 0) expected.emplace_back(VK_LCONTROL, KEYEVENTF_KEYUP);
+        Check(deliveredKeys == expected && !keyCleanupTimerOn && !caps_lock::hook,
+            "partial chord releases exactly the delivered downs before unhooking");
+    }
+    ResetRuntime();
+    sendPlan = {2, 0};
+    Keyboard(WM_KEYDOWN); Keyboard(WM_KEYUP); DispatchShortcuts();
+    Check(Keyboard(WM_KEYDOWN, VK_LCONTROL) == 77 && Keyboard(WM_KEYDOWN, VK_SPACE) == 77,
+        "real presses take over outstanding synthetic keys");
+    UiProc(ui, WM_TIMER, KeyCleanupTimer, 0);
+    Check(deliveredKeys.size() == 2 && !caps_lock::hook && !keyCleanupTimerOn,
+        "cleanup never releases a new physical press");
+}
 }
 
 UINT WINAPI FakeSendInput(UINT count, LPINPUT inputs, int size) {
-    Check(!insideHook, "SendInput must never run inside the mouse hook");
+    Check(!insideHook, "SendInput must run outside both hooks");
     Check(size == sizeof(INPUT), "native INPUT structure size");
     UINT sent = planIndex < sendPlan.size() ? sendPlan[planIndex++] : count;
     if (sent > count) sent = count;
+    if (inputs[0].type == INPUT_KEYBOARD) ++keyBatches;
     for (UINT i = 0; i < sent; ++i) {
-        Check(inputs[i].type == INPUT_MOUSE && inputs[i].mi.dwExtraInfo == InjectionTag, "tagged mouse output");
-        delivered.push_back(inputs[i].mi.dwFlags);
+        if (inputs[i].type == INPUT_KEYBOARD) {
+            Check(inputs[i].ki.dwExtraInfo == InjectionTag, "tagged keyboard output");
+            deliveredKeys.emplace_back(inputs[i].ki.wVk, inputs[i].ki.dwFlags);
+        } else {
+            Check(inputs[i].type == INPUT_MOUSE && inputs[i].mi.dwExtraInfo == InjectionTag, "tagged mouse output");
+            delivered.push_back(inputs[i].mi.dwFlags);
+        }
     }
     return sent;
 }
@@ -378,26 +525,55 @@ UINT_PTR WINAPI FakeSetTimer(HWND, UINT_PTR id, UINT, TIMERPROC) {
     if (failTimer) return 0;
     if (id == HoldTimer) holdTimerOn = true;
     if (id == CleanupTimer) cleanupTimerOn = true;
+    if (id == KeyCleanupTimer) keyCleanupTimerOn = true;
     return id;
 }
 BOOL WINAPI FakeKillTimer(HWND, UINT_PTR id) {
     if (id == HoldTimer) holdTimerOn = false;
     if (id == CleanupTimer) cleanupTimerOn = false;
+    if (id == KeyCleanupTimer) keyCleanupTimerOn = false;
     return TRUE;
 }
-BOOL WINAPI FakePostMessage(HWND, UINT message, WPARAM, LPARAM) {
+BOOL WINAPI FakePostMessage(HWND, UINT message, WPARAM w, LPARAM) {
+    if (message == ShortcutMessage) {
+        if (failShortcutPost) return FALSE;
+        shortcuts.push_back(w);
+    }
+    if (message == InputFailureMessage) keyboardFailurePosted = true;
     return message == OutputMessage && failOutputPost ? FALSE : TRUE;
+}
+LRESULT WINAPI FakeSendMessage(HWND window, UINT message, WPARAM w, LPARAM l) {
+    Check(!insideHook, "hook callbacks never wait on the other thread");
+    return InputProc(window, message, w, l);
 }
 LRESULT WINAPI FakeNextHook(HHOOK, int, WPARAM, LPARAM) { ++nextCalls; return 77; }
 BOOL WINAPI FakeUnhook(HHOOK) { return TRUE; }
-HHOOK WINAPI FakeInstallHook(int, HOOKPROC, HINSTANCE, DWORD) { return failHook ? nullptr : reinterpret_cast<HHOOK>(1); }
-SHORT WINAPI FakeAsyncKey(int key) { return (key == VK_RBUTTON ? physicalRight : physicalMiddle) ? static_cast<SHORT>(0x8000) : 0; }
+HHOOK WINAPI FakeInstallHook(int type, HOOKPROC callback, HINSTANCE, DWORD) {
+    if (type == WH_KEYBOARD_LL) {
+        Check(callback == caps_lock::KeyboardHook, "installs the keyboard callback");
+        return failKeyboardHook ? nullptr : reinterpret_cast<HHOOK>(2);
+    }
+    Check(type == WH_MOUSE_LL && callback == MouseHook, "installs the mouse callback");
+    return failHook ? nullptr : reinterpret_cast<HHOOK>(1);
+}
+SHORT WINAPI FakeAsyncKey(int key) {
+    const SHORT down = static_cast<SHORT>(0x8000);
+    switch (key) {
+    case VK_RBUTTON: return physicalRight ? down : 0;
+    case VK_MBUTTON: return physicalMiddle ? down : 0;
+    case VK_CAPITAL: return physicalCaps ? down : 0;
+    case VK_CONTROL: return physicalCtrl ? down : 0;
+    case VK_SPACE: return physicalSpace ? down : 0;
+    default: return 0;
+    }
+}
 
 int main() {
     // Keep the complete native translation unit checked at warning level 4.
     (void)&InputMain; (void)&UiProc;
     GestureTests();
     RuntimeTests();
-    std::printf("PASS: %u assertions; 100000 gesture replays; native delivery fault tests.\n", checks);
+    KeyboardTests();
+    std::printf("PASS: %u assertions; 100000 gesture replays; keyboard, pause/resume and input delivery tests.\n", checks);
     return 0;
 }

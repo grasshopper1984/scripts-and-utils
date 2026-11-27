@@ -17,12 +17,14 @@ constexpr UINT SetEnabledMessage = WM_APP + 3;
 constexpr UINT StopMessage = WM_APP + 4;
 constexpr UINT SessionMessage = WM_APP + 5;
 constexpr UINT OutputMessage = WM_APP + 6;
+constexpr UINT ShortcutMessage = WM_APP + 7;
+constexpr UINT InputFailureMessage = WM_APP + 8;
 constexpr UINT ToggleId = 1, ExitId = 2, HotkeyId = 1;
-constexpr UINT_PTR HoldTimer = 1, CleanupTimer = 2;
+constexpr UINT_PTR HoldTimer = 1, CleanupTimer = 2, KeyCleanupTimer = 3;
 constexpr ULONG_PTR InjectionTag = 0x524D4944;
 constexpr unsigned HoldMs = 200;
 HWND ui = nullptr;
-HWND inputWindow = nullptr; // Owned and used only by the input thread.
+HWND inputWindow = nullptr; // The input thread owns this window and the mouse hook.
 DWORD inputThreadId = 0;
 HANDLE inputThread = nullptr, readyEvent = nullptr;
 HHOOK mouseHook = nullptr;
@@ -246,6 +248,10 @@ LRESULT CALLBACK InputProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     case SetEnabledMessage:
         SetEnabled(w != 0);
         return 0;
+    case InputFailureMessage:
+        DrainOutput();
+        FailOpen();
+        return 0;
     case SessionMessage: {
         const bool resume = w != 0;
         const bool previous = requestedEnabled;
@@ -294,18 +300,128 @@ unsigned __stdcall InputMain(void*) {
     return 0;
 }
 
+// The tray thread owns the keyboard hook and sends each chord after its callback returns.
+namespace caps_lock {
+enum class Press { idle, native, mapped };
+HHOOK hook = nullptr;
+Press press = Press::idle;
+WPARAM generation = 0; // Discard queued shortcuts from before a pause or session change.
+bool ctrlUpOwed = false, spaceUpOwed = false;
+
+void UnhookIfPaused() noexcept {
+    if (hook && !enabled.load() && press != Press::mapped && !ctrlUpOwed && !spaceUpOwed) {
+        UnhookWindowsHookEx(hook);
+        hook = nullptr;
+    }
+}
+
+LRESULT CALLBACK KeyboardHook(int code, WPARAM message, LPARAM data) noexcept {
+    if (code != HC_ACTION) return CallNextHookEx(nullptr, code, message, data);
+    const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
+    if ((key.flags & LLKHF_INJECTED) || key.dwExtraInfo == InjectionTag)
+        return CallNextHookEx(nullptr, code, message, data);
+    if (key.vkCode == VK_CAPITAL) {
+        if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
+            if (press == Press::idle) {
+                press = Press::native;
+                if (enabled.load()) {
+                    if (PostMessageW(ui, ShortcutMessage, generation, 0)) press = Press::mapped;
+                    else PostMessageW(inputWindow, InputFailureMessage, 0, 0);
+                }
+            }
+            if (press == Press::mapped) return 1; // Also consume auto-repeat across pause/resume.
+        } else if (message == WM_KEYUP || message == WM_SYSKEYUP) {
+            const bool mapped = press == Press::mapped;
+            press = Press::idle;
+            UnhookIfPaused();
+            if (mapped) return 1;
+        }
+    } else {
+        // If a partial send left a key down, real input takes over its release.
+        if (key.vkCode == VK_LCONTROL) ctrlUpOwed = false;
+        if (key.vkCode == VK_SPACE) spaceUpOwed = false;
+    }
+    return CallNextHookEx(nullptr, code, message, data);
+}
+
+INPUT Key(WORD vk, DWORD flags = 0) noexcept {
+    INPUT input{};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = vk;
+    input.ki.dwFlags = flags;
+    input.ki.dwExtraInfo = InjectionTag;
+    return input;
+}
+
+bool SendKeys(INPUT* keys, UINT count) noexcept {
+    const UINT sent = SendInput(count, keys, sizeof(INPUT));
+    for (UINT i = 0; i < sent; ++i) {
+        const bool down = (keys[i].ki.dwFlags & KEYEVENTF_KEYUP) == 0;
+        if (keys[i].ki.wVk == VK_SPACE) spaceUpOwed = down;
+        else ctrlUpOwed = down; // Only left Ctrl is synthesized.
+    }
+    return sent == count;
+}
+
+void ReleaseOwedKeys() noexcept {
+    INPUT keys[2];
+    UINT count = 0;
+    if (spaceUpOwed) keys[count++] = Key(VK_SPACE, KEYEVENTF_KEYUP);
+    if (ctrlUpOwed) keys[count++] = Key(VK_LCONTROL, KEYEVENTF_KEYUP);
+    if (count && !SendKeys(keys, count)) SetTimer(ui, KeyCleanupTimer, 250, nullptr);
+    else KillTimer(ui, KeyCleanupTimer);
+    UnhookIfPaused();
+}
+
+void SendShortcut(WPARAM queuedGeneration) noexcept {
+    if (queuedGeneration != generation || !enabled.load()) return;
+    // A held Space owns its release. A held Ctrl can supply the modifier itself.
+    if (GetAsyncKeyState(VK_SPACE) < 0) return;
+    const bool addCtrl = GetAsyncKeyState(VK_CONTROL) >= 0;
+    INPUT keys[4];
+    UINT count = 0;
+    if (addCtrl) keys[count++] = Key(VK_LCONTROL);
+    keys[count++] = Key(VK_SPACE);
+    keys[count++] = Key(VK_SPACE, KEYEVENTF_KEYUP);
+    if (addCtrl) keys[count++] = Key(VK_LCONTROL, KEYEVENTF_KEYUP);
+    if (!SendKeys(keys, count)) {
+        ReleaseOwedKeys();
+        SendMessageW(inputWindow, InputFailureMessage, 0, 0);
+    }
+}
+
+void SyncHook() noexcept {
+    if (ctrlUpOwed || spaceUpOwed) ReleaseOwedKeys();
+    if (!enabled.load()) { UnhookIfPaused(); return; }
+    if (!hook) {
+        press = GetAsyncKeyState(VK_CAPITAL) < 0 ? Press::native : Press::idle;
+        hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, GetModuleHandleW(nullptr), 0);
+    }
+    if (!hook || ctrlUpOwed || spaceUpOwed)
+        SendMessageW(inputWindow, InputFailureMessage, 0, 0);
+}
+}
+
+void ChangeMappings(UINT command, WPARAM value) noexcept {
+    ++caps_lock::generation;
+    SendMessageW(inputWindow, command, value, 0);
+    // A secure desktop or sleep may hide the matching Caps Lock release.
+    if (command == SessionMessage && !value) caps_lock::press = caps_lock::Press::idle;
+    caps_lock::SyncHook();
+}
+
 void UpdateTray() {
     // Shared icon resources are cached by Windows; state changes do no drawing or allocation.
     int icon = failed.load() ? IDI_RIGHT_MIDDLE_ERROR : enabled.load() ? IDI_RIGHT_MIDDLE : IDI_RIGHT_MIDDLE_PAUSED;
     tray.hIcon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(icon), IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     const wchar_t* text = failed.load() ? L"Right Middle: paused after input error" :
-        enabled.load() ? L"Right Middle: active (hold right 200 ms)" : L"Right Middle: paused";
+        enabled.load() ? L"Right Middle: active (hold right 200 ms, Caps Lock = Ctrl+Space)" : L"Right Middle: paused";
     lstrcpynW(tray.szTip, text, ARRAYSIZE(tray.szTip));
     Shell_NotifyIconW(NIM_MODIFY, &tray);
 }
 
-void Toggle() { PostMessageW(inputWindow, SetEnabledMessage, enabled.load() ? 0 : 1, 0); }
+void Toggle() { ChangeMappings(SetEnabledMessage, enabled.load() ? 0 : 1); }
 
 void ShowMenu() {
     HMENU menu = CreatePopupMenu();
@@ -333,21 +449,28 @@ LRESULT CALLBACK UiProc(HWND window, UINT message, WPARAM w, LPARAM l) {
         if (w == HotkeyId) Toggle();
         return 0;
     case StateMessage:
+        caps_lock::SyncHook();
         UpdateTray();
+        return 0;
+    case ShortcutMessage:
+        caps_lock::SendShortcut(w);
+        return 0;
+    case WM_TIMER:
+        if (w == KeyCleanupTimer) caps_lock::ReleaseOwedKeys();
         return 0;
     case WM_WTSSESSION_CHANGE:
         if (w == WTS_SESSION_LOCK || w == WTS_CONSOLE_DISCONNECT || w == WTS_REMOTE_DISCONNECT)
-            PostMessageW(inputWindow, SessionMessage, 0, 0);
+            ChangeMappings(SessionMessage, 0);
         else if (w == WTS_SESSION_UNLOCK || w == WTS_SESSION_LOGON || w == WTS_REMOTE_CONNECT || w == WTS_CONSOLE_CONNECT)
-            PostMessageW(inputWindow, SessionMessage, 1, 0);
+            ChangeMappings(SessionMessage, 1);
         return 0;
     case WM_POWERBROADCAST:
-        if (w == PBT_APMSUSPEND) PostMessageW(inputWindow, SessionMessage, 0, 0);
+        if (w == PBT_APMSUSPEND) ChangeMappings(SessionMessage, 0);
         else if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND)
-            PostMessageW(inputWindow, SessionMessage, 1, 0);
+            ChangeMappings(SessionMessage, 1);
         return TRUE;
     case WM_QUERYENDSESSION:
-        PostMessageW(inputWindow, SetEnabledMessage, 0, 0);
+        ChangeMappings(SetEnabledMessage, 0);
         return TRUE;
     case WM_ENDSESSION:
         if (w) DestroyWindow(window);
@@ -356,6 +479,8 @@ LRESULT CALLBACK UiProc(HWND window, UINT message, WPARAM w, LPARAM l) {
         DestroyWindow(window);
         return 0;
     case WM_DESTROY:
+        caps_lock::ReleaseOwedKeys();
+        if (caps_lock::hook) { UnhookWindowsHookEx(caps_lock::hook); caps_lock::hook = nullptr; }
         UnregisterHotKey(window, HotkeyId);
         WTSUnRegisterSessionNotification(window);
         Shell_NotifyIconW(NIM_DELETE, &tray);
@@ -411,8 +536,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int) {
         MessageBoxW(nullptr, L"Could not start the input thread. No remapping is active.", L"Right Middle", MB_OK | MB_ICONERROR);
         DestroyWindow(ui);
     }
-    // A self-contained smoke run can start and stop the actual hook without clicks.
-    if (lstrcmpW(command, L"--smoke") == 0) PostMessageW(ui, WM_CLOSE, 0, 0);
+    bool smokePassed = true;
+    if (lstrcmpW(command, L"--smoke") == 0) {
+        caps_lock::SyncHook();
+        smokePassed = enabled.load() && caps_lock::hook;
+        if (smokePassed) {
+            SendMessageW(ui, WM_HOTKEY, HotkeyId, 0);
+            smokePassed = !enabled.load() && !failed.load();
+            SendMessageW(ui, WM_HOTKEY, HotkeyId, 0);
+            smokePassed = smokePassed && enabled.load() && caps_lock::hook;
+        }
+        PostMessageW(ui, WM_CLOSE, 0, 0);
+    }
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         TranslateMessage(&message);
@@ -421,6 +556,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int) {
     if (inputThread) CloseHandle(inputThread);
     if (readyEvent) CloseHandle(readyEvent);
     CloseHandle(singleton);
-    return failed.load() ? 1 : 0;
+    return failed.load() || !smokePassed ? 1 : 0;
 }
 #endif
